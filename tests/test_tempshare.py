@@ -114,16 +114,50 @@ def test_healthz_is_open(client):
 
 def test_login_sets_cookie_and_rejects_wrong_password(client, app):
     assert client.post("/api/login", data={"password": "nope"}).status_code == 401
-    r = client.post("/api/login", data={"password": app.DEFAULT_PASSWORD})
+    r = client.post("/api/login", data={"password": app.TEST_PASSWORD})
     assert r.status_code == 200
     assert client.get("/api/shares").status_code == 200  # session cookie now carried
 
 
 def test_logout_ends_the_session(client, app):
-    client.post("/api/login", data={"password": app.DEFAULT_PASSWORD})
+    client.post("/api/login", data={"password": app.TEST_PASSWORD})
     assert client.get("/api/shares").status_code == 200
     assert client.post("/api/logout").status_code == 200
     assert client.get("/api/shares").status_code == 401
+
+def test_missing_admin_password_fails_closed(client, app):
+    app.PASSWORD_FILE.unlink(missing_ok=True)
+    response = client.post("/api/login", data={"password": "anything"})
+    assert response.status_code == 503
+    assert not app.PASSWORD_FILE.exists(), "login must never create a known default password"
+
+
+def test_legacy_password_hash_requires_local_rotation(client, app):
+    # A pre-hardening deployment may have a hash made from the old default.
+    # Without the new marker, even a previously valid hash must not authenticate.
+    app.PASSWORD_VERSION_FILE.unlink(missing_ok=True)
+    response = client.post("/api/login", data={"password": app.TEST_PASSWORD})
+    assert response.status_code == 503
+    assert app.PASSWORD_FILE.exists()
+
+
+def test_login_is_rate_limited(client, app):
+    for _ in range(app.LOGIN_MAX_ATTEMPTS):
+        response = client.post("/api/login", data={"password": "wrong-password"})
+        assert response.status_code == 401
+    blocked = client.post("/api/login", data={"password": app.TEST_PASSWORD})
+    assert blocked.status_code == 429
+    assert int(blocked.headers["retry-after"]) > 0
+
+
+def test_login_cookie_is_secure_when_forwarded_over_https(client, app):
+    response = client.post(
+        "/api/login",
+        data={"password": app.TEST_PASSWORD},
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert response.status_code == 200
+    assert "secure" in response.headers["set-cookie"].lower()
 
 
 # ---------------------------------------------------------------- publish ----
@@ -268,23 +302,47 @@ def test_visitor_log_records_ip_and_ua(client, auth, site, app):
 
 
 # ---------------------------------------------------------------- security ---
-def test_traversal_is_blocked(client, auth, site):
+def test_traversal_is_blocked(client, auth, site, app):
     make_share(client, auth, slug="t", local_path=str(site))
-    for attack in ("/t/../../../../etc/passwd", "/t/..%2f..%2f..%2fetc%2fpasswd"):
+    # A sibling directory shares the textual prefix "storage/t" but is outside
+    # the share root. This specifically catches string.startswith() checks.
+    sibling = app.STORAGE / "t2"
+    sibling.mkdir()
+    (sibling / "secret.txt").write_text("sibling secret", encoding="utf-8")
+    for attack in (
+        "/t/../../../../etc/passwd",
+        "/t/..%2f..%2f..%2fetc%2fpasswd",
+        "/t/..%2ft2/secret.txt",
+    ):
         r = client.get(attack)
         assert r.status_code in (403, 404), attack
         assert "root:" not in r.text
+        assert "sibling secret" not in r.text
 
 
-def test_zip_slip_is_rejected(client, auth, tmp_path):
+def test_zip_slip_is_rejected(client, auth, tmp_path, app):
     evil = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil, "w") as zf:
         zf.writestr("../escaped.txt", "pwned")
+        # This path starts with ".../slip" as text, but escapes to sibling "slip2".
+        zf.writestr("../slip2/escaped.txt", "prefix bypass")
         zf.writestr("ok.txt", "fine")
     r = make_share(client, auth, slug="slip", file=("evil.zip", evil.read_bytes(), "application/zip"))
     assert r.status_code == 400
     assert not (tmp_path / "escaped.txt").exists()
+    assert not (app.STORAGE / "slip2" / "escaped.txt").exists()
     assert client.get("/slip/").status_code == 404
+
+
+def test_zip_expansion_limit_is_enforced(client, auth, tmp_path, app, monkeypatch):
+    monkeypatch.setattr(app, "MAX_EXTRACTED_MB", 0)
+    archive = tmp_path / "large.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("payload.txt", "x")
+    response = make_share(client, auth, slug="zipbomb", file=("large.zip", archive.read_bytes(), "application/zip"))
+    assert response.status_code == 413
+    assert not (app.STORAGE / "zipbomb").exists()
+    assert not list(app.TMP.iterdir())
 
 
 # ----------------------------------------------------------------- delete ---
@@ -368,40 +426,42 @@ def test_slug_redirects_to_trailing_slash(client, auth, site):
 
 # -------------------------------------------------------- password change ----
 def test_change_password_requires_current(client, auth, app):
-    r = client.post("/api/password", headers=auth, data={"current": "wrong", "new": "newpassword1"})
+    r = client.post("/api/password", headers=auth, data={"current": "wrong", "new": "new-strong-password-2026"})
     assert r.status_code == 403
-    assert client.post("/api/login", data={"password": app.DEFAULT_PASSWORD}).status_code == 200
+    assert client.post("/api/login", data={"password": app.TEST_PASSWORD}).status_code == 200
 
 
 def test_change_password_then_login(client, auth, app):
-    r = client.post("/api/password", headers=auth, data={"current": app.DEFAULT_PASSWORD, "new": "newpassword1"})
+    client.post("/api/login", data={"password": app.TEST_PASSWORD})
+    r = client.post("/api/password", headers=auth, data={"current": app.TEST_PASSWORD, "new": "new-strong-password-2026"})
     assert r.status_code == 200, r.text
-    assert client.post("/api/login", data={"password": app.DEFAULT_PASSWORD}).status_code == 401
-    assert client.post("/api/login", data={"password": "newpassword1"}).status_code == 200
+    assert client.get("/api/shares").status_code == 401
+    assert client.post("/api/login", data={"password": app.TEST_PASSWORD}).status_code == 401
+    assert client.post("/api/login", data={"password": "new-strong-password-2026"}).status_code == 200
 
 
 def test_change_password_rejects_short(client, auth, app):
-    r = client.post("/api/password", headers=auth, data={"current": app.DEFAULT_PASSWORD, "new": "short"})
+    r = client.post("/api/password", headers=auth, data={"current": app.TEST_PASSWORD, "new": "short"})
     assert r.status_code == 400
 
 
 def test_password_is_stored_hashed_not_plaintext(app):
-    app.set_password("supersecret1")
+    app.set_password("supersecretpassword2026")
     raw = app.PASSWORD_FILE.read_text()
-    assert "supersecret1" not in raw
+    assert "supersecretpassword2026" not in raw
     assert raw.startswith("scrypt$")
 
 
 def test_change_password_changes_hash(client, auth, app):
     before = app.load_password_hash()
-    client.post("/api/password", headers=auth, data={"current": app.DEFAULT_PASSWORD, "new": "anotherpass1"})
+    client.post("/api/password", headers=auth, data={"current": app.TEST_PASSWORD, "new": "another-strong-password-2026"})
     assert app.load_password_hash() != before
-    assert app.check_password("anotherpass1") is True
-    assert app.check_password(app.DEFAULT_PASSWORD) is False
+    assert app.check_password("another-strong-password-2026") is True
+    assert app.check_password(app.TEST_PASSWORD) is False
 
 
 def test_password_endpoints_need_auth(client, app):
-    assert client.post("/api/password", data={"current": app.DEFAULT_PASSWORD, "new": "whatever12"}).status_code == 401
+    assert client.post("/api/password", data={"current": app.TEST_PASSWORD, "new": "whatever-strong-password-2026"}).status_code == 401
     assert client.post("/api/2fa/setup").status_code == 401
     assert client.post("/api/2fa/enable", data={"secret": "X", "code": "1"}).status_code == 401
     assert client.post("/api/2fa/disable").status_code == 401
@@ -443,17 +503,17 @@ def test_2fa_setup_enable_login_disable(client, auth, app, monkeypatch):
                        data={"secret": secret, "code": code}).status_code == 200
 
     # now a password alone is not enough
-    assert client.post("/api/login", data={"password": app.DEFAULT_PASSWORD}).status_code == 401
-    ok = client.post("/api/login", data={"password": app.DEFAULT_PASSWORD, "code": code})
+    assert client.post("/api/login", data={"password": app.TEST_PASSWORD}).status_code == 401
+    ok = client.post("/api/login", data={"password": app.TEST_PASSWORD, "code": code})
     assert ok.status_code == 200
 
     assert client.post("/api/2fa/disable", headers=auth).status_code == 200
-    assert client.post("/api/login", data={"password": app.DEFAULT_PASSWORD}).status_code == 200
+    assert client.post("/api/login", data={"password": app.TEST_PASSWORD}).status_code == 200
 
 
 def test_session_endpoint(client, app):
     assert client.get("/api/session").json()["authenticated"] is False
-    client.post("/api/login", data={"password": app.DEFAULT_PASSWORD})
+    client.post("/api/login", data={"password": app.TEST_PASSWORD})
     body = client.get("/api/session").json()
     assert body["authenticated"] is True and body["user"] == "admin"
 
