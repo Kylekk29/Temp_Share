@@ -111,8 +111,8 @@
         <p class="msg" id="login-msg"></p>
       </form>
 
-      <p class="hint">First run? The default password is <code>12345678</code> — change it under
-        <b>Settings</b> right after you sign in.</p>
+      <p class="hint">First run or after an upgrade? Ask the server operator to configure a new
+        admin password with <code>python server.py --set-admin-password</code>.</p>
     </div>
   </div>
 </section>
@@ -232,8 +232,8 @@
         <div class="grid3">
           <label class="field"><span>Current</span>
             <input type="password" name="current" autocomplete="current-password" required></label>
-          <label class="field"><span>New <em>min 8 characters</em></span>
-            <input type="password" name="new" autocomplete="new-password" required></label>
+          <label class="field"><span>New <em>min 14 characters</em></span>
+            <input type="password" name="new" autocomplete="new-password" minlength="14" required></label>
           <label class="field"><span>Repeat new</span>
             <input type="password" id="pw-repeat" autocomplete="new-password" required></label>
         </div>
@@ -665,6 +665,7 @@ $('#pw-form').addEventListener('submit', async (e) => {
     const j = await api('/api/password', {method: 'POST', body: f});
     setMsg('#pw-msg', j.message, 'ok');
     e.target.reset();
+    location.reload();
   } catch (err) { setMsg('#pw-msg', err.message, 'bad'); }
 });
 
