@@ -45,6 +45,7 @@ HKT = timezone(timedelta(hours=8))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "800"))
 ONCE_GRACE_SECONDS = int(os.environ.get("ONCE_GRACE_SECONDS", "30"))
 PASSWORD_FILE = BASE / ".admin-password"
+PASSWORD_VERSION_FILE = BASE / ".admin-password-version"
 TOTP_FILE = BASE / ".admin-2fa"
 SESSION_FILE = DATA / "sessions.json"
 SESSION_DAYS = 30
@@ -258,10 +259,16 @@ def hash_password(password: str, salt: str) -> str:
 
 
 def load_password_hash() -> Optional[str]:
-    """Return the configured password hash; never create a known default."""
-    if not PASSWORD_FILE.exists():
+    """Return only a password explicitly configured under the current format.
+
+    The version marker deliberately invalidates legacy auto-generated/default
+    credentials after upgrade. An operator must set a fresh password locally.
+    """
+    if not PASSWORD_FILE.exists() or not PASSWORD_VERSION_FILE.exists():
         return None
     try:
+        if PASSWORD_VERSION_FILE.read_text(encoding="utf-8").strip() != "scrypt-v2":
+            return None
         return PASSWORD_FILE.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
@@ -273,6 +280,8 @@ def set_password(new: str) -> None:
     salt = secrets.token_hex(16)
     PASSWORD_FILE.write_text(f"scrypt${salt}${hash_password(new, salt)}", encoding="utf-8")
     PASSWORD_FILE.chmod(0o600)
+    PASSWORD_VERSION_FILE.write_text("scrypt-v2\n", encoding="utf-8")
+    PASSWORD_VERSION_FILE.chmod(0o600)
 
 
 def _login_rate_limit_key(request: Request) -> str:
