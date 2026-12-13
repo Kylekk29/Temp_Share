@@ -282,6 +282,8 @@ def set_password(new: str) -> None:
     PASSWORD_FILE.chmod(0o600)
     PASSWORD_VERSION_FILE.write_text("scrypt-v2\n", encoding="utf-8")
     PASSWORD_VERSION_FILE.chmod(0o600)
+    # A local password reset also revokes sessions created with the old credential.
+    SESSION_FILE.unlink(missing_ok=True)
 
 
 def _login_rate_limit_key(request: Request) -> str:
