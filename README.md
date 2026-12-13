@@ -65,11 +65,12 @@ PORT=19011 python server.py
 ```
 
 There is no built-in or default admin password. The first command prompts for a password and
-stores only a `scrypt` hash in `./.admin-password` (mode 600), plus a format marker in
-`./.admin-password-version`. After upgrading from an earlier release, the old hash is
+stores only a `scrypt` hash in `./data/.admin-password` (mode 600), plus a format marker in
+`./data/.admin-password-version`. After upgrading from an earlier release, legacy root-level
+credentials are copied into `data/`; the old hash is
 intentionally rejected until you run this command once to choose a fresh password. Run it as
 the service account before starting the app; use it again to rotate an existing password.
-A separate `./.api-token` is generated for the `tshare` CLI and automation.
+A separate `./data/.api-token` is generated for the `tshare` CLI and automation.
 
 ## Publish something
 
@@ -85,7 +86,7 @@ A separate `./.api-token` is generated for the `tshare` CLI and automation.
 `tshare` is a thin wrapper over the HTTP API, so anything it does you can do with `curl`:
 
 ```bash
-TOKEN=$(cat .api-token)
+TOKEN=$(cat data/.api-token)
 curl -X POST localhost:19011/api/shares \
   -H "X-Token: $TOKEN" \
   -F slug=demo -F days=7 -F local_path=/abs/path/to/folder
@@ -204,7 +205,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-52 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
+54 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
 navigation-vs-asset classification, password hashing + change flow, login lockout, missing-password
 fail-closed behavior, secure cookies, TOTP (against the RFC vectors), traversal guards, zip-slip,
 ZIP expansion limits, downloads, and the visitor log.

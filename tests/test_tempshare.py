@@ -132,6 +132,24 @@ def test_missing_admin_password_fails_closed(client, app):
     assert not app.PASSWORD_FILE.exists(), "login must never create a known default password"
 
 
+def test_runtime_secret_paths_are_inside_writable_data_directory(app):
+    assert app.TOKEN_FILE.parent == app.DATA
+    assert app.PASSWORD_FILE.parent == app.DATA
+    assert app.PASSWORD_VERSION_FILE.parent == app.DATA
+    assert app.TOTP_FILE.parent == app.DATA
+
+
+def test_runtime_secret_migration_copies_legacy_files(tmp_path, app, monkeypatch):
+    legacy = tmp_path / "legacy-admin-password"
+    current = tmp_path / "data" / ".admin-password"
+    current.unlink(missing_ok=True)  # fixture has already installed its test password
+    legacy.write_text("legacy-hash", encoding="utf-8")
+    monkeypatch.setattr(app, "LEGACY_SECRET_FILES", ((legacy, current),))
+    app.migrate_runtime_secrets()
+    assert current.read_text(encoding="utf-8") == "legacy-hash"
+    assert current.stat().st_mode & 0o077 == 0
+
+
 def test_legacy_password_hash_requires_local_rotation(client, app):
     # A pre-hardening deployment may have a hash made from the old default.
     # Without the new marker, even a previously valid hash must not authenticate.

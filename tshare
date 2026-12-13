@@ -11,9 +11,10 @@
 # Talks to the local API with the admin token (never leaves the box).
 set -euo pipefail
 
-APP=/home/app/temp-share
-TOKEN="$(<"$APP/.api-token")"
-API=http://127.0.0.1:19011
+APP="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TOKEN_FILE="$APP/data/.api-token"
+TOKEN="$(<"$TOKEN_FILE")"
+API="${TEMP_SHARE_API:-http://127.0.0.1:19011}"
 
 case "${1:-}" in
   ""|-h|--help)

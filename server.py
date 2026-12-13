@@ -39,15 +39,23 @@ DATA = BASE / "data"
 STORAGE = BASE / "storage"
 TMP = BASE / "tmp"
 SHARES_FILE = DATA / "shares.json"
-TOKEN_FILE = BASE / ".api-token"
+# Runtime credentials live under DATA, which the systemd unit explicitly allows
+# the service account to write. Migrate legacy root-level files on first upgrade.
+TOKEN_FILE = DATA / ".api-token"
 PORT = int(os.environ.get("PORT", "19011"))
 HKT = timezone(timedelta(hours=8))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "800"))
 ONCE_GRACE_SECONDS = int(os.environ.get("ONCE_GRACE_SECONDS", "30"))
-PASSWORD_FILE = BASE / ".admin-password"
-PASSWORD_VERSION_FILE = BASE / ".admin-password-version"
-TOTP_FILE = BASE / ".admin-2fa"
+PASSWORD_FILE = DATA / ".admin-password"
+PASSWORD_VERSION_FILE = DATA / ".admin-password-version"
+TOTP_FILE = DATA / ".admin-2fa"
 SESSION_FILE = DATA / "sessions.json"
+LEGACY_SECRET_FILES = (
+    (BASE / ".api-token", TOKEN_FILE),
+    (BASE / ".admin-password", PASSWORD_FILE),
+    (BASE / ".admin-password-version", PASSWORD_VERSION_FILE),
+    (BASE / ".admin-2fa", TOTP_FILE),
+)
 SESSION_DAYS = 30
 LOGIN_MAX_ATTEMPTS = int(os.environ.get("LOGIN_MAX_ATTEMPTS", "5"))
 LOGIN_WINDOW_SECONDS = int(os.environ.get("LOGIN_WINDOW_SECONDS", "300"))
@@ -66,6 +74,16 @@ DEFAULT_DOCS = ["index.html", "index.htm", "Index.html"]
 for d in (DATA, STORAGE, TMP):
     d.mkdir(parents=True, exist_ok=True)
 
+
+def migrate_runtime_secrets() -> None:
+    """Copy legacy root-level secrets into the systemd-writable data directory."""
+    for legacy, current in LEGACY_SECRET_FILES:
+        if legacy.exists() and not current.exists():
+            shutil.copy2(legacy, current)
+            current.chmod(0o600)
+
+
+migrate_runtime_secrets()
 if not TOKEN_FILE.exists():
     TOKEN_FILE.write_text(secrets.token_urlsafe(24), encoding="utf-8")
     TOKEN_FILE.chmod(0o600)
