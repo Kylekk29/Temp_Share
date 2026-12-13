@@ -55,11 +55,12 @@ https://temp.example.com/chemistry-rev/
 git clone <repo> && cd Temp_Share
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+python server.py --set-admin-password  # 设置唯一管理员密码（至少 14 个字符）
 PORT=19011 python server.py
 # → http://127.0.0.1:19011
 ```
 
-用首次启动时设置的密码登录，然后立刻到**设置**里修改。面板在 `./.admin-password`（权限 600）里保存的是 `scrypt` 哈希，而不是密码本身。另有 `./.api-token` 供 `tshare` 命令行和自动化使用。
+系统没有内置或默认管理员密码。请在启动服务前，以服务运行账户执行第一条命令；程序会交互式要求输入密码，并只在 `./.admin-password`（权限 600）中保存 `scrypt` 哈希。以后也可用同一命令轮换密码。另有 `./.api-token` 供 `tshare` 命令行和自动化使用。
 
 ## 发布内容
 
@@ -126,7 +127,7 @@ curl -X POST localhost:19011/api/shares \
 | `POST` | `/api/login` | 表单 `password` + 可选的 `code`（TOTP）；设置会话 cookie |
 | `POST` | `/api/logout` | 结束当前会话 |
 | `GET` | `/api/session` | 这个浏览器是否已登录？是否开启双重验证？ |
-| `POST` | `/api/password` | 表单 `current`、`new`（至少 8 个字符） |
+| `POST` | `/api/password` | 表单 `current`、`new`（至少 14 个字符） |
 | `POST` | `/api/2fa/setup` | 生成 TOTP 密钥（`otpauth://` 网址） |
 | `POST` | `/api/2fa/enable` | 表单 `secret`、`code`：验证通过后开启双重验证 |
 | `POST` | `/api/2fa/disable` | 关闭双重验证 |
@@ -142,18 +143,17 @@ curl -X POST localhost:19011/api/shares \
 
 ## 安全
 
-- **路径穿越**已被阻止：解析后的目标必须位于 `storage/<slug>/` 内。
-- **Zip-slip**已被阻止：解压前会解析并检查每个压缩包成员。
-- **密码**使用 `sha256(盐 + ":" + 密码)`，每个分享有独立的随机盐，不会明文保存。
-- **不安全的 slug** 会被拒绝（`^[a-z0-9][a-z0-9._-]{0,63}$`），重复的返回 `409`。
-- **管理员密码**以 `scrypt(密码, 每次安装独立的盐)` 保存，不可逆，也不会写进日志。
-- **会话**是保存在 `data/sessions.json` 中的随机 32 字节 ID，有效期 30 天，通过 HttpOnly cookie 发送；修改密码或在所有设备退出登录都会使其失效。
+- **路径穿越**使用路径组件包含关系检查，避免名称仅有文本前缀相同的相邻目录被误判为安全。
+- **Zip-slip 和符号链接条目**会在解压前被拒绝。ZIP 还设有解压后总容量上限（`MAX_EXTRACTED_MB`，默认 2048 MB）及条目数量上限（`MAX_ZIP_FILES`，默认 10000），降低压缩炸弹风险。
+- **管理员密码**没有默认值，也不会自动创建默认密码。请运行 `python server.py --set-admin-password` 设置；密码至少 14 个字符，并以每次安装独立盐值的 scrypt 哈希保存。
+- **登录尝试**每 5 分钟最多允许 5 次失败，超过后锁定 15 分钟。限流状态保存在单个进程内存中；多 worker 或多实例部署应使用共享的外部限流器。
+- **会话**是保存在 `data/sessions.json` 中的随机 32 字节 ID，有效期 30 天，通过 HttpOnly cookie 发送；请求经 HTTPS 转发时 cookie 会标记为 Secure。修改管理员密码会使所有浏览器会话失效。
 - **双重验证（可选）**是符合标准的 TOTP（RFC 6238，SHA-1，6 位数字，30 秒），已用 RFC 测试向量验证，并容忍一个步长的时钟偏差。只用标准库，没有额外依赖。
 - `tshare` 命令行用 `.api-token`（权限 600）认证，所以自动化永远不需要密码。
-- 上传有大小上限（`MAX_UPLOAD_MB`，默认 800）。
+- 上传大小上限为 `MAX_UPLOAD_MB`（默认 800 MB）。
 
-已知限制，直说：密码接口没有限流，没有按分享统计带宽，访客记录信任 `X-Forwarded-For`（在你自己的 nginx 后面没问题，在不可信的代理后面就不对）。文件分享网站也是滥用的重灾区：如果将来要把一个开放的发布入口暴露到公网，请*先*加上发布认证和滥用监控。
-
+已知限制：登录限流在进程重启后会重置，且不会跨多个 worker 共享。访客记录信任转发的 IP 标头，因此应让服务只监听本机回环地址，并放在自有 nginx 后面；nginx 必须覆盖 `X-Real-IP` 和 `X-Forwarded-For`。目前没有按分享统计带宽。
+ 
 ## 配置
 
 | 环境变量 | 默认值 | 含义 |
@@ -161,6 +161,11 @@ curl -X POST localhost:19011/api/shares \
 | `PORT` | `19011` | 监听端口（回环地址） |
 | `MAX_UPLOAD_MB` | `800` | 单次上传上限 |
 | `ONCE_GRACE_SECONDS` | `30` | 一次性链接继续提供资源的时长 |
+| `MAX_EXTRACTED_MB` | `2048` | 单个 ZIP 解压后的最大容量 |
+| `MAX_ZIP_FILES` | `10000` | ZIP 条目数量上限 |
+| `LOGIN_MAX_ATTEMPTS` | `5` | 一个时间窗口内允许的登录失败次数 |
+| `LOGIN_WINDOW_SECONDS` | `300` | 登录失败统计窗口 |
+| `LOGIN_LOCKOUT_SECONDS` | `900` | 超过失败次数后的锁定时间 |
 
 ## 测试
 
@@ -169,7 +174,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-43 个测试，不需要网络。覆盖存储辅助函数、过期 / 销毁逻辑、一次性语义、导航与资源请求的分类、密码哈希与修改流程、TOTP（对照 RFC 测试向量）、路径穿越防护、zip-slip、下载和访客记录。
+47 个测试，不需要网络。覆盖存储辅助函数、过期 / 销毁逻辑、一次性语义、导航与资源请求的分类、密码哈希与修改流程、登录限流、缺少管理员密码时拒绝登录、HTTPS Secure Cookie、TOTP（对照 RFC 测试向量）、路径穿越防护、zip-slip、ZIP 解压容量限制、下载和访客记录。
 
 ## 部署（systemd + nginx）
 
