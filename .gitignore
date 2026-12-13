@@ -6,9 +6,12 @@ data/*.json
 storage/
 tmp/
 .api-token
+.admin-password
+.admin-2fa
 .env
 .pytest_cache/
 shots/
 data/backups/
-.admin-password
 shares.json
+*.log
+*.log.*
