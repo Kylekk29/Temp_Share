@@ -132,6 +132,13 @@ def test_missing_admin_password_fails_closed(client, app):
     assert not app.PASSWORD_FILE.exists(), "login must never create a known default password"
 
 
+def test_runtime_secret_paths_are_inside_writable_data_directory(app):
+    assert app.TOKEN_FILE.parent == app.DATA
+    assert app.PASSWORD_FILE.parent == app.DATA
+    assert app.PASSWORD_VERSION_FILE.parent == app.DATA
+    assert app.TOTP_FILE.parent == app.DATA
+
+
 def test_runtime_secret_migration_copies_legacy_files(tmp_path, app, monkeypatch):
     legacy = tmp_path / "legacy-admin-password"
     current = tmp_path / "data" / ".admin-password"
