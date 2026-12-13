@@ -86,7 +86,7 @@ A separate `./data/.api-token` is generated for the `tshare` CLI and automation.
 `tshare` is a thin wrapper over the HTTP API, so anything it does you can do with `curl`:
 
 ```bash
-TOKEN=$(cat .api-token)
+TOKEN=$(cat data/.api-token)
 curl -X POST localhost:19011/api/shares \
   -H "X-Token: $TOKEN" \
   -F slug=demo -F days=7 -F local_path=/abs/path/to/folder
@@ -205,7 +205,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-53 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
+54 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
 navigation-vs-asset classification, password hashing + change flow, login lockout, missing-password
 fail-closed behavior, secure cookies, TOTP (against the RFC vectors), traversal guards, zip-slip,
 ZIP expansion limits, downloads, and the visitor log.
