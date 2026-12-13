@@ -142,6 +142,7 @@ def test_runtime_secret_paths_are_inside_writable_data_directory(app):
 def test_runtime_secret_migration_copies_legacy_files(tmp_path, app, monkeypatch):
     legacy = tmp_path / "legacy-admin-password"
     current = tmp_path / "data" / ".admin-password"
+    current.unlink(missing_ok=True)  # fixture has already installed its test password
     legacy.write_text("legacy-hash", encoding="utf-8")
     monkeypatch.setattr(app, "LEGACY_SECRET_FILES", ((legacy, current),))
     app.migrate_runtime_secrets()
