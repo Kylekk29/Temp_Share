@@ -174,7 +174,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-48 个测试，不需要网络。覆盖存储辅助函数、过期 / 销毁逻辑、一次性语义、导航与资源请求的分类、密码哈希与修改流程、登录限流、缺少管理员密码时拒绝登录、HTTPS Secure Cookie、TOTP（对照 RFC 测试向量）、路径穿越防护、zip-slip、ZIP 解压容量限制、下载和访客记录。
+52 个测试，不需要网络。覆盖存储辅助函数、过期 / 销毁逻辑、一次性语义、导航与资源请求的分类、密码哈希与修改流程、登录限流、缺少管理员密码时拒绝登录、HTTPS Secure Cookie、TOTP（对照 RFC 测试向量）、路径穿越防护、zip-slip、ZIP 解压容量限制、下载和访客记录。
 
 ## 部署（systemd + nginx）
 
