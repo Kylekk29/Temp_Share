@@ -27,6 +27,10 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "TOTP_FILE", tmp_path / ".admin-2fa", raising=False)
     monkeypatch.setattr(server, "SESSION_FILE", data / "sessions.json", raising=False)
     monkeypatch.setattr(server, "TOKEN", "test-token", raising=False)
+    server._LOGIN_ATTEMPTS.clear()
+    server._LOGIN_BLOCKED_UNTIL.clear()
+    server.TEST_PASSWORD = "test-admin-password-2026"
+    server.set_password(server.TEST_PASSWORD)
     return server
 
 
