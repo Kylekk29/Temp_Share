@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import getpass
 import hashlib
 import hmac
 import html
@@ -19,7 +20,9 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import struct
+import sys
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -45,7 +48,13 @@ PASSWORD_FILE = BASE / ".admin-password"
 TOTP_FILE = BASE / ".admin-2fa"
 SESSION_FILE = DATA / "sessions.json"
 SESSION_DAYS = 30
-DEFAULT_PASSWORD = "12345678"
+LOGIN_MAX_ATTEMPTS = int(os.environ.get("LOGIN_MAX_ATTEMPTS", "5"))
+LOGIN_WINDOW_SECONDS = int(os.environ.get("LOGIN_WINDOW_SECONDS", "300"))
+LOGIN_LOCKOUT_SECONDS = int(os.environ.get("LOGIN_LOCKOUT_SECONDS", "900"))
+MAX_EXTRACTED_MB = int(os.environ.get("MAX_EXTRACTED_MB", "2048"))
+MAX_ZIP_FILES = int(os.environ.get("MAX_ZIP_FILES", "10000"))
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+_LOGIN_BLOCKED_UNTIL: dict[str, float] = {}
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 INLINE_SUFFIXES = {
     ".html", ".htm", ".css", ".js", ".json", ".svg", ".png", ".jpg", ".jpeg",
@@ -249,15 +258,53 @@ def hash_password(password: str, salt: str) -> str:
 
 
 def load_password_hash() -> Optional[str]:
+    """Return the configured password hash; never create a known default."""
     if not PASSWORD_FILE.exists():
-        set_password(DEFAULT_PASSWORD)
-    return PASSWORD_FILE.read_text(encoding="utf-8").strip() or None
+        return None
+    try:
+        return PASSWORD_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
 
 
 def set_password(new: str) -> None:
+    if len(new) < 14:
+        raise ValueError("admin password must be at least 14 characters")
     salt = secrets.token_hex(16)
     PASSWORD_FILE.write_text(f"scrypt${salt}${hash_password(new, salt)}", encoding="utf-8")
     PASSWORD_FILE.chmod(0o600)
+
+
+def _login_rate_limit_key(request: Request) -> str:
+    # nginx overwrites X-Real-IP with $remote_addr; the service binds to loopback.
+    return (request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")).strip()
+
+
+def check_login_rate_limit(key: str) -> None:
+    now = time.monotonic()
+    blocked_until = _LOGIN_BLOCKED_UNTIL.get(key, 0.0)
+    if blocked_until > now:
+        retry = max(1, int(blocked_until - now))
+        raise HTTPException(429, "too many login attempts; try again later", headers={"Retry-After": str(retry)})
+    attempts = [stamp for stamp in _LOGIN_ATTEMPTS.get(key, []) if now - stamp < LOGIN_WINDOW_SECONDS]
+    _LOGIN_ATTEMPTS[key] = attempts
+    if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+        _LOGIN_BLOCKED_UNTIL[key] = now + LOGIN_LOCKOUT_SECONDS
+        raise HTTPException(429, "too many login attempts; try again later", headers={"Retry-After": str(LOGIN_LOCKOUT_SECONDS)})
+
+
+def record_login_failure(key: str) -> None:
+    now = time.monotonic()
+    attempts = [stamp for stamp in _LOGIN_ATTEMPTS.get(key, []) if now - stamp < LOGIN_WINDOW_SECONDS]
+    attempts.append(now)
+    _LOGIN_ATTEMPTS[key] = attempts
+    if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+        _LOGIN_BLOCKED_UNTIL[key] = now + LOGIN_LOCKOUT_SECONDS
+
+
+def clear_login_failures(key: str) -> None:
+    _LOGIN_ATTEMPTS.pop(key, None)
+    _LOGIN_BLOCKED_UNTIL.pop(key, None)
 
 
 def check_password(password: str) -> bool:
@@ -408,17 +455,29 @@ def force_sweep(request: Request) -> JSONResponse:
 # ------------------------------------------------------------------ admin ---
 @app.post("/api/login")
 def login(
+    request: Request,
     username: str = Form("admin"),
     password: str = Form(...),
     code: str = Form(""),
 ) -> JSONResponse:
+    if not load_password_hash():
+        raise HTTPException(503, detail="admin password is not configured; run: python server.py --set-admin-password")
+    key = _login_rate_limit_key(request)
+    check_login_rate_limit(key)
     if not check_password(password):
+        record_login_failure(key)
         raise HTTPException(status_code=401, detail="wrong password")
     if not check_totp(code):
+        record_login_failure(key)
         raise HTTPException(status_code=401, detail="wrong 2FA code")
+    clear_login_failures(key)
     sid = make_session("admin")
     resp = JSONResponse({"ok": True, "twofa": bool(totp_secret())})
-    resp.set_cookie("ts_session", sid, max_age=86400 * SESSION_DAYS, httponly=True, samesite="lax")
+    forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip().lower()
+    resp.set_cookie(
+        "ts_session", sid, max_age=86400 * SESSION_DAYS,
+        httponly=True, secure=(forwarded_proto == "https"), samesite="lax",
+    )
     return resp
 
 
@@ -452,10 +511,14 @@ def change_password(
     require_auth(request)
     if not check_password(current):
         raise HTTPException(403, "current password is wrong")
-    if len(new) < 8:
-        raise HTTPException(400, "new password must be at least 8 characters")
+    if len(new) < 14:
+        raise HTTPException(400, "new password must be at least 14 characters")
     set_password(new)
-    return JSONResponse({"ok": True, "message": "password updated"})
+    # Password rotation invalidates every existing browser session.
+    _save_sessions({})
+    resp = JSONResponse({"ok": True, "message": "password updated; please sign in again"})
+    resp.delete_cookie("ts_session")
+    return resp
 
 
 @app.post("/api/2fa/setup")
@@ -552,13 +615,33 @@ def create_share(
                 fh.write(chunk)
         if safe.lower().endswith(".zip"):
             kind = "zip"
-            with zipfile.ZipFile(tmpf) as zf:
-                for member in zf.namelist():
-                    target = (dest / member).resolve()
-                    if not str(target).startswith(str(dest.resolve())):
-                        raise HTTPException(400, "unsafe zip member path")
-                zf.extractall(dest)
-            tmpf.unlink(missing_ok=True)
+            try:
+                with zipfile.ZipFile(tmpf) as zf:
+                    members = zf.infolist()
+                    if len(members) > MAX_ZIP_FILES:
+                        raise HTTPException(413, f"zip contains more than {MAX_ZIP_FILES} entries")
+                    expanded_size = sum(member.file_size for member in members if not member.is_dir())
+                    if expanded_size > (MAX_EXTRACTED_MB << 20):
+                        raise HTTPException(413, f"zip expands beyond {MAX_EXTRACTED_MB}MB")
+                    root = dest.resolve()
+                    for member in members:
+                        target = (dest / member.filename).resolve()
+                        if not target.is_relative_to(root):
+                            raise HTTPException(400, "unsafe zip member path")
+                        mode = member.external_attr >> 16
+                        if stat.S_ISLNK(mode):
+                            raise HTTPException(400, "symbolic links are not allowed in zip uploads")
+                    zf.extractall(dest)
+            except HTTPException:
+                tmpf.unlink(missing_ok=True)
+                shutil.rmtree(dest, ignore_errors=True)
+                raise
+            except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+                tmpf.unlink(missing_ok=True)
+                shutil.rmtree(dest, ignore_errors=True)
+                raise HTTPException(400, "invalid zip archive") from exc
+            finally:
+                tmpf.unlink(missing_ok=True)
             # single top folder in zip -> flatten so the URL is clean
             entries = [p for p in dest.iterdir() if not p.name.startswith("__MACOSX")]
             if len(entries) == 1 and entries[0].is_dir():
@@ -832,7 +915,7 @@ def serve(slug: str, path: str, request: Request) -> Response:
 
     root = (STORAGE / slug).resolve()
     target = (root / path).resolve()
-    if not str(target).startswith(str(root)):
+    if not target.is_relative_to(root):
         raise HTTPException(403, "forbidden")
     if not target.exists():
         raise HTTPException(404, "not found")
@@ -896,6 +979,18 @@ def index() -> HTMLResponse:
 
 
 if __name__ == "__main__":
+    if "--set-admin-password" in sys.argv:
+        first = getpass.getpass("New admin password (minimum 14 characters): ")
+        second = getpass.getpass("Confirm new admin password: ")
+        if first != second:
+            raise SystemExit("Passwords do not match.")
+        try:
+            set_password(first)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Admin password saved to {PASSWORD_FILE} (mode 600).")
+        raise SystemExit(0)
+
     import uvicorn
 
     uvicorn.run(app, host="127.0.0.1", port=PORT)
