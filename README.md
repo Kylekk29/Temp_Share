@@ -204,7 +204,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-48 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
+52 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
 navigation-vs-asset classification, password hashing + change flow, login lockout, missing-password
 fail-closed behavior, secure cookies, TOTP (against the RFC vectors), traversal guards, zip-slip,
 ZIP expansion limits, downloads, and the visitor log.
