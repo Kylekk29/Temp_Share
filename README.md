@@ -59,13 +59,15 @@ no pure black, no 3-equal-column feature rows. The seed tokens (CSS variables) a
 git clone <repo> && cd Temp_Share
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+python server.py --set-admin-password  # configure a unique admin password (14+ characters)
 PORT=19011 python server.py
 # → http://127.0.0.1:19011
 ```
 
-Sign in with the password set at first run — then change it immediately under **Settings**.
-The panel stores a `scrypt` hash in `./.admin-password` (mode 600), never the password itself.
-A separate `./.api-token` still exists for the `tshare` CLI and automation.
+There is no built-in or default admin password. The first command prompts for a password and
+stores only a `scrypt` hash in `./.admin-password` (mode 600). Run it as the service account
+before starting the app; use it again to rotate an existing password. A separate
+`./.api-token` is generated for the `tshare` CLI and automation.
 
 ## Publish something
 
@@ -139,7 +141,7 @@ Admin routes need `X-Token: <token>` or the panel cookie.
 | `POST` | `/api/login` | form `password` + optional `code` (TOTP); sets the session cookie |
 | `POST` | `/api/logout` | end this session |
 | `GET` | `/api/session` | is this browser signed in? is 2FA on? |
-| `POST` | `/api/password` | form `current`, `new` (min 8 chars) |
+| `POST` | `/api/password` | form `current`, `new` (minimum 14 characters) |
 | `POST` | `/api/2fa/setup` | mint a TOTP secret (`otpauth://` URL) |
 | `POST` | `/api/2fa/enable` | form `secret`, `code` — verifies then switches 2FA on |
 | `POST` | `/api/2fa/disable` | switch 2FA off |
@@ -156,23 +158,30 @@ Admin routes need `X-Token: <token>` or the panel cookie.
 
 ## Security
 
-- **Path traversal** blocked: the resolved target must sit inside `storage/<slug>/`.
-- **Zip-slip** blocked: every archive member is resolved and checked before extraction.
-- **Passwords** are `sha256(salt + ":" + password)` with a per-share random salt — never stored raw.
-- **Unsafe slugs** rejected (`^[a-z0-9][a-z0-9._-]{0,63}$`), duplicates return `409`.
-- **Admin password** is stored as `scrypt(password, per-install salt)` — never reversible, never logged.
+- **Path traversal** is blocked with component-aware path containment checks, including sibling
+  directory names that share a textual prefix.
+- **Zip-slip and symlink entries** are rejected before extraction. ZIP uploads are also capped by
+  expanded size (`MAX_EXTRACTED_MB`, default 2048) and entry count (`MAX_ZIP_FILES`, default 10000)
+  to reduce archive-bomb risk.
+- **Admin password** has no default or automatic fallback. Configure it with
+  `python server.py --set-admin-password`; passwords must be at least 14 characters and are stored
+  as `scrypt(password, per-install salt)`.
+- **Login attempts** are rate-limited to 5 failures per 5 minutes, followed by a 15-minute
+  per-process lockout. This in-memory limiter is intended for the single-process deployment;
+  use an external shared limiter if running multiple workers or replicas.
 - **Sessions** are random 32-byte ids in `data/sessions.json` with a 30-day expiry, sent as an
-  HttpOnly cookie; changing the password or signing out everywhere drops them.
+  HttpOnly cookie. The cookie is marked Secure when the request is forwarded as HTTPS. Password
+  rotation invalidates all browser sessions.
 - **2FA (optional)** is standards-compliant TOTP (RFC 6238, SHA-1, 6 digits, 30s) verified against
   the RFC test vectors, with one step of clock-drift tolerance. Stdlib only — no extra dependency.
 - The `tshare` CLI authenticates with `.api-token` (mode 600), so automation never needs the password.
 - Uploads are capped (`MAX_UPLOAD_MB`, default 800).
 
-Known limits, stated plainly: no rate limiting on the password endpoint, no per-share bandwidth
-accounting, and the visitor log trusts `X-Forwarded-For` (fine behind your own nginx, wrong behind
-an untrusted proxy). File-sharing sites are also hotbeds of abuse — if this ever faces the public
-internet with an open publish path, add auth on publish and abuse monitoring *before* that.
-
+Known limits, stated plainly: the login limiter is in-memory and resets on process restart; it is
+not shared across multiple workers. The visitor log trusts forwarded IP headers, so keep the
+service bound to loopback behind your own nginx, which must overwrite `X-Real-IP` and
+`X-Forwarded-For`. No per-share bandwidth accounting is provided.
+ 
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -180,6 +189,11 @@ internet with an open publish path, add auth on publish and abuse monitoring *be
 | `PORT` | `19011` | listen port (loopback) |
 | `MAX_UPLOAD_MB` | `800` | per-upload cap |
 | `ONCE_GRACE_SECONDS` | `30` | how long a one-time link keeps serving assets |
+| `MAX_EXTRACTED_MB` | `2048` | maximum expanded size of one ZIP |
+| `MAX_ZIP_FILES` | `10000` | maximum ZIP entries |
+| `LOGIN_MAX_ATTEMPTS` | `5` | failed logins allowed per window |
+| `LOGIN_WINDOW_SECONDS` | `300` | login failure window |
+| `LOGIN_LOCKOUT_SECONDS` | `900` | lockout duration after too many failures |
 
 ## Tests
 
@@ -188,9 +202,10 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-43 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
-navigation-vs-asset classification, password hashing + change flow, TOTP (against the RFC
-vectors), traversal guards, zip-slip, downloads, and the visitor log.
+47 tests, no network needed. Covers storage helpers, expiry/burn logic, one-time semantics,
+navigation-vs-asset classification, password hashing + change flow, login lockout, missing-password
+fail-closed behavior, secure cookies, TOTP (against the RFC vectors), traversal guards, zip-slip,
+ZIP expansion limits, downloads, and the visitor log.
 
 ## Deploy (systemd + nginx)
 
