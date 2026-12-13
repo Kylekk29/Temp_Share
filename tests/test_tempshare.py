@@ -132,6 +132,15 @@ def test_missing_admin_password_fails_closed(client, app):
     assert not app.PASSWORD_FILE.exists(), "login must never create a known default password"
 
 
+def test_legacy_password_hash_requires_local_rotation(client, app):
+    # A pre-hardening deployment may have a hash made from the old default.
+    # Without the new marker, even a previously valid hash must not authenticate.
+    app.PASSWORD_VERSION_FILE.unlink(missing_ok=True)
+    response = client.post("/api/login", data={"password": app.TEST_PASSWORD})
+    assert response.status_code == 503
+    assert app.PASSWORD_FILE.exists()
+
+
 def test_login_is_rate_limited(client, app):
     for _ in range(app.LOGIN_MAX_ATTEMPTS):
         response = client.post("/api/login", data={"password": "wrong-password"})
